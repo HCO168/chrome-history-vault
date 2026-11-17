@@ -1,0 +1,10 @@
+/.build/
+/dist/
+/.swiftpm/
+.DS_Store
+*.sqlite*
+*.csv
+History
+History-journal
+History-wal
+History-shm

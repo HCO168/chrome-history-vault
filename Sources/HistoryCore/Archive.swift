@@ -1,0 +1,262 @@
+import Darwin
+import Foundation
+
+public struct Visit: Identifiable, Sendable {
+    public let id: Int64
+    public let profile: String
+    public let address: String
+    public let title: String
+    public let chromeTime: Int64
+
+    public var date: Date {
+        Date(timeIntervalSince1970: Double(chromeTime) / 1_000_000 - 11_644_473_600)
+    }
+
+    public var webURL: URL? {
+        guard let url = URL(string: address),
+              let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              url.host != nil else { return nil }
+        return url
+    }
+}
+
+public struct ArchivePage: Sendable {
+    public let visits: [Visit]
+    public let total: Int
+    public let matching: Int
+    public let profiles: [String]
+}
+
+public struct CaptureReport: Sendable {
+    public let time: Date
+    public let profiles: [String]
+    public let added: Int
+    public let warnings: [String]
+}
+
+public actor Archive {
+    public nonisolated let directory: URL
+    private let chromeDirectory: URL
+    private let files = FileManager.default
+    private var connection: Database?
+
+    public init(directory: URL, chromeDirectory: URL) {
+        self.directory = directory
+        self.chromeDirectory = chromeDirectory
+    }
+
+    private var archiveFile: URL { directory.appendingPathComponent("Archive.sqlite") }
+
+    private func database() throws -> Database {
+        if let connection { return connection }
+        try privateDirectory(directory)
+        let db = try Database(archiveFile)
+        try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: archiveFile.path)
+        try db.execute("""
+            CREATE TABLE IF NOT EXISTS archive (
+                id INTEGER PRIMARY KEY, profile TEXT NOT NULL, visit_id INTEGER NOT NULL,
+                visit_time INTEGER NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL,
+                UNIQUE(profile, visit_id, visit_time, url)
+            );
+            CREATE INDEX IF NOT EXISTS archive_time ON archive(visit_time DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS archive_profile_time ON archive(profile, visit_time DESC, id DESC);
+            """)
+        connection = db
+        return db
+    }
+
+    public func capture(now: Date = .now) throws -> CaptureReport {
+        let db = try database()
+        let candidates: [URL]
+        do {
+            candidates = try files.contentsOfDirectory(
+                at: chromeDirectory, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                options: [.skipsHiddenFiles]
+            ).sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        } catch {
+            let reason = (error as NSError).code == NSFileNoSuchFileError
+                || (error as NSError).code == NSFileReadNoSuchFileError
+                ? "未找到 Chrome 用户资料。请安装 Chrome 并至少访问一个网页。"
+                : "无法读取 Chrome 用户资料。请检查 macOS 文件访问权限后重试。"
+            return CaptureReport(time: now, profiles: [], added: 0, warnings: [reason])
+        }
+
+        var imported: [String] = []
+        var warnings: [String] = []
+        var added = 0
+        var found = false
+        let day = ISO8601DateFormatter()
+        day.formatOptions = [.withFullDate]
+        let snapshots = directory.appendingPathComponent("Snapshots/\(day.string(from: now))")
+        for candidate in candidates {
+            let profile = candidate.lastPathComponent
+            let source = candidate.appendingPathComponent("History")
+            do {
+                let info = try candidate.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                guard info.isDirectory == true, info.isSymbolicLink != true else { continue }
+                let sourceInfo = try source.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                guard sourceInfo.isRegularFile == true, sourceInfo.isSymbolicLink != true else { continue }
+            } catch {
+                let code = (error as NSError).code
+                if code == NSFileNoSuchFileError || code == NSFileReadNoSuchFileError { continue }
+                found = true
+                warnings.append("\(profile)：无法访问 Chrome 历史数据库")
+                continue
+            }
+            found = true
+            do {
+                added += try importProfile(profile, from: source, into: db)
+                imported.append(profile)
+            } catch {
+                warnings.append("\(profile)：归档失败（\(error.localizedDescription)）")
+                continue
+            }
+            do {
+                let target = snapshots.appendingPathComponent("Chrome").appendingPathComponent(profile)
+                    .appendingPathComponent("History.sqlite")
+                if !files.fileExists(atPath: target.path) {
+                    try snapshot(Database(source, readOnly: true), to: target)
+                }
+            } catch {
+                warnings.append("\(profile)：原始快照失败（\(error.localizedDescription)）")
+            }
+        }
+        if !imported.isEmpty {
+            let destination = snapshots.appendingPathComponent("Archive.sqlite")
+            if !files.fileExists(atPath: destination.path) {
+                do { try snapshot(db, to: destination) }
+                catch { warnings.append("归档快照失败（\(error.localizedDescription)）") }
+            }
+        }
+        if !found { warnings.append("未发现有历史记录的 Chrome 用户资料。请先用 Chrome 访问网页。") }
+        return CaptureReport(time: now, profiles: imported, added: added, warnings: warnings)
+    }
+
+    private func importProfile(_ profile: String, from source: URL, into db: Database) throws -> Int {
+        let attach = try db.prepare("ATTACH DATABASE ? AS chrome")
+        try attach.bind(source.absoluteString + "?mode=ro", 1)
+        try attach.step()
+        let change: Int
+        do {
+            let insert = try db.prepare("""
+                INSERT INTO archive (profile, visit_id, visit_time, url, title)
+                SELECT ?, visits.id, visits.visit_time, urls.url, coalesce(urls.title, '')
+                FROM chrome.visits JOIN chrome.urls ON urls.id = visits.url
+                WHERE urls.url IS NOT NULL AND visits.visit_time IS NOT NULL
+                ON CONFLICT (profile, visit_id, visit_time, url) DO NOTHING
+                """)
+            try insert.bind(profile, 1)
+            try insert.step()
+            change = db.changes
+        } catch {
+            try db.execute("DETACH DATABASE chrome")
+            throw error
+        }
+        try db.execute("DETACH DATABASE chrome")
+        return change
+    }
+
+    public func page(query: String = "", profile: String? = nil, offset: Int = 0, limit: Int = 100) throws -> ArchivePage {
+        let db = try database()
+        let filters = try db.prepare("SELECT DISTINCT profile FROM archive ORDER BY profile COLLATE NOCASE")
+        var profiles: [String] = []
+        while try filters.step() { profiles.append(filters.text(0)) }
+
+        let total = try db.prepare("SELECT count(*) FROM archive")
+        try total.step()
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let conditions = [
+            profile.map { _ in "profile = ?" },
+            term.isEmpty ? nil : "(instr(lower(title), lower(?)) > 0 OR instr(lower(url), lower(?)) > 0)"
+        ].compactMap { $0 }
+        let predicate = conditions.isEmpty ? "" : " WHERE " + conditions.joined(separator: " AND ")
+        let parameters = [profile, term.isEmpty ? nil : term, term.isEmpty ? nil : term].compactMap { $0 }
+        let count = try db.prepare("SELECT count(*) FROM archive" + predicate)
+        let rows = try db.prepare("""
+            SELECT id, profile, url, title, visit_time FROM archive\(predicate)
+            ORDER BY visit_time DESC, id DESC LIMIT ? OFFSET ?
+            """)
+        for (index, value) in parameters.enumerated() {
+            try count.bind(value, Int32(index + 1))
+            try rows.bind(value, Int32(index + 1))
+        }
+        try count.step()
+        try rows.bind(limit, Int32(parameters.count + 1))
+        try rows.bind(offset, Int32(parameters.count + 2))
+        var visits: [Visit] = []
+        while try rows.step() { visits.append(visit(from: rows)) }
+        return ArchivePage(visits: visits, total: Int(total.integer(0)), matching: Int(count.integer(0)), profiles: profiles)
+    }
+
+    public func exportCSV(to destination: URL) throws {
+        guard destination.pathExtension.lowercased() == "csv" else {
+            throw DatabaseError(message: "请选择扩展名为 .csv 的文件")
+        }
+        let db = try database()
+        let rows = try db.prepare("SELECT id, profile, url, title, visit_time FROM archive ORDER BY visit_time DESC, id DESC")
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+        let temporary = temporaryFile(beside: destination)
+        defer { try? files.removeItem(at: temporary) }
+        try makePrivateFile(temporary)
+        let output = try FileHandle(forWritingTo: temporary)
+        defer { try? output.close() }
+        var buffer = "\u{FEFF}Profile,URL,Title,Visit Time (UTC)\r\n"
+        while try rows.step() {
+            let visit = visit(from: rows)
+            let remainder = visit.chromeTime % 1_000_000
+            let micros = (remainder + 1_000_000) % 1_000_000
+            let seconds = visit.chromeTime / 1_000_000 - 11_644_473_600 - (remainder < 0 ? 1 : 0)
+            let base = formatter.string(from: Date(timeIntervalSince1970: Double(seconds)))
+            let timestamp = base + String(format: ".%06lldZ", micros)
+            buffer += [visit.profile, visit.address, visit.title, timestamp].map(csvField).joined(separator: ",") + "\r\n"
+            if buffer.utf8.count >= 65_536 {
+                try output.write(contentsOf: Data(buffer.utf8))
+                buffer.removeAll(keepingCapacity: true)
+            }
+        }
+        try output.write(contentsOf: Data(buffer.utf8))
+        try output.synchronize()
+        try output.close()
+        guard rename(temporary.path, destination.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+
+    private func csvField(_ field: String) -> String {
+        let active = field.drop(while: { $0.isWhitespace || $0.isNewline }).first
+        let needsEscape = active.map { "=+-@＝＋－＠".contains($0) } == true
+            || field.first.map { "\t\r\n".contains($0) } == true
+        let safe = (needsEscape ? "'" : "") + field
+        return "\"" + safe.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+    }
+
+    private func visit(from row: Statement) -> Visit {
+        Visit(id: row.integer(0), profile: row.text(1), address: row.text(2), title: row.text(3), chromeTime: row.integer(4))
+    }
+
+    private func privateDirectory(_ url: URL) throws {
+        try files.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    }
+
+    private func temporaryFile(beside destination: URL) -> URL {
+        destination.deletingLastPathComponent().appendingPathComponent(".history-vault-\(UUID().uuidString)")
+    }
+
+    private func makePrivateFile(_ url: URL) throws {
+        let descriptor = open(url.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        close(descriptor)
+    }
+
+    private func snapshot(_ source: Database, to destination: URL) throws {
+        try privateDirectory(destination.deletingLastPathComponent())
+        let temporary = temporaryFile(beside: destination)
+        defer { try? files.removeItem(at: temporary) }
+        try makePrivateFile(temporary)
+        try source.backup(to: Database(temporary))
+        try files.moveItem(at: temporary, to: destination)
+    }
+}

@@ -1,0 +1,307 @@
+import AppKit
+import HistoryCore
+import ServiceManagement
+import SwiftUI
+
+@main
+struct HistoryVaultApp: App {
+    @StateObject private var model = VaultModel()
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some Scene {
+        Window("Chrome 历史归档", id: "vault") {
+            VaultView(model: model)
+                .frame(minWidth: 760, minHeight: 545)
+        }
+        .defaultSize(width: 1040, height: 700)
+
+        MenuBarExtra("Chrome 历史归档", systemImage: "archivebox") {
+            Button("打开归档") {
+                NSApp.activate(ignoringOtherApps: true)
+                openWindow(id: "vault")
+            }
+            if model.hasStarted {
+                Button("立即归档") { Task { await model.capture() } }
+                    .disabled(model.busy)
+                Button(model.automatic ? "暂停自动归档" : "恢复自动归档") {
+                    model.setAutomatic(!model.automatic)
+                }
+            }
+            Divider()
+            Button("退出") { NSApp.terminate(nil) }
+        }
+    }
+}
+
+private struct VaultView: View {
+    @ObservedObject var model: VaultModel
+    @State private var startAtLogin = false
+    @Environment(\.controlActiveState) private var windowState
+
+    var body: some View {
+        Group {
+            if model.hasStarted { workspace }
+            else { introduction }
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+        .onChange(of: windowState) { _ in model.updateLoginStatus() }
+        .alert("Chrome 历史归档", isPresented: Binding(
+            get: { model.operationError != nil },
+            set: { if !$0 { model.dismissError() } }
+        )) {
+            Button("好", role: .cancel) { model.dismissError() }
+        } message: {
+            Text(model.operationError ?? "")
+        }
+    }
+
+    private var introduction: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            Image(systemName: "archivebox.fill")
+                .font(.system(size: 33, weight: .medium))
+                .foregroundStyle(.white)
+                .frame(width: 62, height: 62)
+                .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 17))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Chrome 历史归档").font(.system(size: 36, weight: .bold))
+                Text("把这台 Mac 上仍可读取的 Chrome 访问记录备份到本机。")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+            }
+            VStack(alignment: .leading, spacing: 13) {
+                Label("自动识别各个 Chrome 用户资料", systemImage: "person.2")
+                Label("首次导入后，每 15 分钟检查新增访问", systemImage: "clock")
+                Label("支持搜索、CSV 导出和每日 SQLite 快照", systemImage: "externaldrive")
+            }
+            .font(.body)
+            VStack(alignment: .leading, spacing: 12) {
+                Toggle("登录这台 Mac 时自动启动", isOn: $startAtLogin)
+                    .toggleStyle(.checkbox)
+                Button("开始本机归档") {
+                    model.start()
+                    if startAtLogin { model.setLogin(true) }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(48)
+        .frame(maxWidth: 600, maxHeight: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var workspace: some View {
+        VStack(spacing: 0) {
+            header
+            VStack(spacing: 13) {
+                if let warning = model.captureError {
+                    warningBox([warning])
+                } else if let warnings = model.report?.warnings, !warnings.isEmpty {
+                    warningBox(warnings)
+                }
+                filters
+                results
+                pagination
+            }
+            .padding(24)
+        }
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("访问记录").font(.system(size: 29, weight: .bold))
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(model.automatic ? Color.green : Color.secondary)
+                            .frame(width: 7, height: 7)
+                            .accessibilityHidden(true)
+                        Text(model.automatic ? "自动归档 · 每 15 分钟" : "自动归档已暂停")
+                        if let report = model.report {
+                            Text("·").accessibilityHidden(true)
+                            Text("上次检查 \(report.time.formatted(date: .abbreviated, time: .shortened)) · 新增 \(report.added.formatted()) 条")
+                        }
+                    }
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    Task { await model.capture() }
+                } label: {
+                    if model.busy {
+                        ProgressView().controlSize(.small).accessibilityLabel("正在归档")
+                    } else {
+                        Label("立即归档", systemImage: "arrow.clockwise")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(model.busy)
+                Menu {
+                    Button("导出全部 CSV…", action: model.chooseExport)
+                        .disabled(model.exporting || model.page?.total == 0 || model.page == nil)
+                    Button("在访达中打开归档文件夹", action: model.revealArchive)
+                        .disabled(model.page == nil)
+                    Divider()
+                    Button(model.automatic ? "暂停自动归档" : "恢复自动归档") {
+                        model.setAutomatic(!model.automatic)
+                    }
+                    if model.loginStatus == .requiresApproval {
+                        Button("在系统设置中批准登录项") { SMAppService.openSystemSettingsLoginItems() }
+                    }
+                    if model.loginStatus == .enabled || model.loginStatus == .requiresApproval {
+                        Button("取消登录时启动") { model.setLogin(false) }
+                    } else {
+                        Button("登录时启动") { model.setLogin(true) }
+                    }
+                } label: {
+                    Label("归档选项", systemImage: "ellipsis.circle")
+                        .labelStyle(.iconOnly)
+                }
+                .fixedSize()
+                .accessibilityLabel("归档选项")
+            }
+            if let message = model.exportMessage {
+                Label(message, systemImage: "checkmark.circle").foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 26)
+        .padding(.vertical, 21)
+        .frame(maxWidth: .infinity)
+        .background(.regularMaterial)
+    }
+
+    private func warningBox(_ warnings: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(warnings.enumerated()), id: \.offset) { _, warning in
+                Label(warning, systemImage: "exclamationmark.circle")
+            }
+        }
+        .font(.callout)
+        .foregroundStyle(.primary)
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var filters: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 7) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+                TextField("搜索标题或网址", text: $model.query)
+                    .textFieldStyle(.plain)
+                    .accessibilityLabel("搜索标题或网址")
+                if !model.query.isEmpty {
+                    Button {
+                        model.query = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清除搜索")
+                }
+            }
+            .padding(8)
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
+            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color.secondary.opacity(0.24)))
+            Picker("用户资料", selection: $model.profile) {
+                Text("所有用户资料").tag("")
+                ForEach(model.page?.profiles ?? [], id: \.self) { Text($0).tag($0) }
+            }
+            .labelsHidden()
+            .accessibilityLabel("用户资料")
+            .fixedSize()
+        }
+        .onChange(of: model.query) { _ in model.reload(reset: true, delay: true) }
+        .onChange(of: model.profile) { _ in model.reload(reset: true) }
+    }
+
+    @ViewBuilder private var results: some View {
+        if let page = model.page {
+            if page.visits.isEmpty {
+                VStack(spacing: 9) {
+                    Image(systemName: page.total == 0 ? "tray" : "magnifyingglass")
+                        .font(.title).foregroundStyle(.secondary).accessibilityHidden(true)
+                    Text(page.total == 0 ? "归档中还没有记录" : "没有匹配的访问记录").font(.headline)
+                    if page.total > 0 {
+                        Text("试试其他关键词或用户资料。").foregroundStyle(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List(page.visits) { visit in
+                    HStack(spacing: 14) {
+                        Image(systemName: "globe")
+                            .font(.system(size: 17))
+                            .foregroundStyle(Color.accentColor)
+                            .frame(width: 34, height: 34)
+                            .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 9))
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(visit.title.isEmpty ? visit.address : visit.title)
+                                .fontWeight(.medium)
+                                .lineLimit(1)
+                            Text(visit.address).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        Spacer()
+                        VStack(alignment: .trailing, spacing: 4) {
+                            Text(visit.date.formatted(date: .abbreviated, time: .shortened))
+                                .font(.callout.monospacedDigit())
+                            Text(visit.profile).font(.caption).foregroundStyle(.secondary)
+                        }
+                        if let url = visit.webURL {
+                            Button {
+                                NSWorkspace.shared.open(url)
+                            } label: {
+                                Image(systemName: "arrow.up.right").frame(width: 16)
+                            }
+                            .buttonStyle(.borderless)
+                            .help("在浏览器中打开")
+                            .accessibilityLabel("在浏览器中打开")
+                        }
+                    }
+                    .padding(.vertical, 5)
+                    .contextMenu {
+                        Button("复制网址") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(visit.address, forType: .string)
+                        }
+                    }
+                }
+                .listStyle(.plain)
+            }
+        } else if model.busy {
+            ProgressView("正在导入 Chrome 历史…")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            Text(model.captureError == nil ? "等待首次归档" : "暂时无法显示归档")
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private var pagination: some View {
+        HStack {
+            if let page = model.page {
+                Text("共 \(page.total.formatted()) 条")
+                if page.matching != page.total { Text("· 匹配 \(page.matching.formatted()) 条") }
+                Spacer()
+                if page.matching > 0 {
+                    Text("\((model.offset + 1).formatted())–\(min(model.offset + model.pageSize, page.matching).formatted())")
+                        .monospacedDigit()
+                }
+                Button { model.navigate(by: -1) } label: { Image(systemName: "chevron.left") }
+                    .disabled(model.offset == 0)
+                    .accessibilityLabel("上一页")
+                Button { model.navigate(by: 1) } label: { Image(systemName: "chevron.right") }
+                    .disabled(model.offset + model.pageSize >= page.matching)
+                    .accessibilityLabel("下一页")
+            }
+        }
+        .font(.callout)
+        .foregroundStyle(.secondary)
+    }
+}
