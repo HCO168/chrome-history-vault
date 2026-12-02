@@ -71,6 +71,38 @@ final class ArchiveTests: XCTestCase {
         withExtendedLifetime(second) {}
     }
 
+    /// Chrome 运行时用独占锁打开 History，其他连接直接读取会得到 database is locked。
+    func testCapturesProfileLockedExclusivelyByChrome() async throws {
+        let directory = chrome.appendingPathComponent("Default", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let source = directory.appendingPathComponent("History")
+        let chromeConnection = try Database(source)
+        try chromeConnection.execute("""
+            PRAGMA locking_mode=EXCLUSIVE;
+            CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT);
+            CREATE TABLE visits (id INTEGER PRIMARY KEY, url INTEGER, visit_time INTEGER);
+            INSERT INTO urls VALUES (1, 'https://example.org/locked', '锁定');
+            INSERT INTO visits VALUES (1, 1, 13300000000000000);
+            INSERT INTO visits VALUES (2, 1, 13300000001000000);
+            """)
+        XCTAssertThrowsError(try Database(source, readOnly: true).prepare("SELECT count(*) FROM visits").step())
+
+        let report = try await archive.capture()
+        XCTAssertTrue(report.warnings.isEmpty, "\(report.warnings)")
+        XCTAssertEqual(report.added, 2)
+        XCTAssertEqual(report.profiles, ["Default"])
+
+        try chromeConnection.execute("INSERT INTO visits VALUES (3, 1, 13300000002000000)")
+        let next = try await archive.capture()
+        XCTAssertEqual(next.added, 1)
+        let unchanged = try await archive.capture()
+        XCTAssertEqual(unchanged.added, 0)
+        XCTAssertEqual(unchanged.profiles, ["Default"])
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: output.appendingPathComponent(".staging").path)
+        XCTAssertTrue(leftovers.isEmpty, "\(leftovers)")
+        withExtendedLifetime(chromeConnection) {}
+    }
+
     func testReportsBrokenProfileAndRetriesWithoutLosingGoodData() async throws {
         _ = try profile("Default")
         let directory = chrome.appendingPathComponent("Broken")
