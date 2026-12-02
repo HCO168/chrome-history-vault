@@ -6,12 +6,14 @@ import SwiftUI
 @main
 struct HistoryVaultApp: App {
     @StateObject private var model = VaultModel()
+    @StateObject private var updater = Updater()
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
         Window("Chrome 历史归档", id: "vault") {
-            VaultView(model: model)
+            VaultView(model: model, updater: updater)
                 .frame(minWidth: 760, minHeight: 545)
+                .task { await updater.launch() }
         }
         .defaultSize(width: 1040, height: 700)
 
@@ -28,6 +30,12 @@ struct HistoryVaultApp: App {
                 }
             }
             Divider()
+            Button("检查更新…") {
+                NSApp.activate(ignoringOtherApps: true)
+                openWindow(id: "vault")
+                Task { await updater.check(userInitiated: true) }
+            }
+            .disabled(updater.busy)
             Button("退出") { NSApp.terminate(nil) }
         }
     }
@@ -35,6 +43,7 @@ struct HistoryVaultApp: App {
 
 private struct VaultView: View {
     @ObservedObject var model: VaultModel
+    @ObservedObject var updater: Updater
     @State private var startAtLogin = false
     @Environment(\.controlActiveState) private var windowState
 
@@ -52,6 +61,52 @@ private struct VaultView: View {
             Button("好", role: .cancel) { model.dismissError() }
         } message: {
             Text(model.operationError ?? "")
+        }
+        .alert("检查更新", isPresented: Binding(
+            get: { updateMessage != nil },
+            set: { if !$0 { updater.dismissMessage() } }
+        )) {
+            Button("好", role: .cancel) { updater.dismissMessage() }
+        } message: {
+            Text(updateMessage ?? "")
+        }
+    }
+
+    private var updateMessage: String? {
+        switch updater.state {
+        case .upToDate: return "当前版本 \(updater.currentVersion) 已是最新版本。"
+        case .failed(let message): return message
+        default: return nil
+        }
+    }
+
+    @ViewBuilder private var updateBanner: some View {
+        switch updater.state {
+        case .available(let version):
+            HStack(spacing: 10) {
+                Label("新版本 \(version) 可用（当前 \(updater.currentVersion)）", systemImage: "arrow.down.circle")
+                if let page = updater.release?.page {
+                    Link("更新内容", destination: page)
+                }
+                Spacer()
+                Button("更新并重新打开") { Task { await updater.install() } }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+            }
+            .font(.callout)
+            .padding(10)
+            .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+        case .installing(let version):
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                Text("正在下载并安装 \(version)，完成后会自动重新打开…")
+                Spacer()
+            }
+            .font(.callout)
+            .padding(10)
+            .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+        default:
+            EmptyView()
         }
     }
 
@@ -96,6 +151,7 @@ private struct VaultView: View {
         VStack(spacing: 0) {
             header
             VStack(spacing: 13) {
+                updateBanner
                 if let warning = model.captureError {
                     warningBox([warning])
                 } else if let warnings = model.report?.warnings, !warnings.isEmpty {
@@ -149,6 +205,11 @@ private struct VaultView: View {
                     Button(model.automatic ? "暂停自动归档" : "恢复自动归档") {
                         model.setAutomatic(!model.automatic)
                     }
+                    Divider()
+                    Button("检查更新…") { Task { await updater.check(userInitiated: true) } }
+                        .disabled(updater.busy)
+                    Toggle("自动检查更新", isOn: $updater.automatic)
+                    Divider()
                     if model.loginStatus == .requiresApproval {
                         Button("在系统设置中批准登录项") { SMAppService.openSystemSettingsLoginItems() }
                     }

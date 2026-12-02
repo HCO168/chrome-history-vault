@@ -27,6 +27,11 @@ public struct ArchivePage: Sendable {
     public let profiles: [String]
 }
 
+struct FileStamp: Equatable, Sendable {
+    let size: Int64
+    let modified: Date?
+}
+
 public struct CaptureReport: Sendable {
     public let time: Date
     public let profiles: [String]
@@ -39,6 +44,8 @@ public actor Archive {
     private let chromeDirectory: URL
     private let files = FileManager.default
     private var connection: Database?
+    private var importedStamps: [String: [FileStamp]] = [:]
+    private var cleanedStaging = false
 
     public init(directory: URL, chromeDirectory: URL) {
         self.directory = directory
@@ -67,6 +74,10 @@ public actor Archive {
 
     public func capture(now: Date = .now) throws -> CaptureReport {
         let db = try database()
+        if !cleanedStaging {
+            try? files.removeItem(at: stagingRoot)
+            cleanedStaging = true
+        }
         let candidates: [URL]
         do {
             candidates = try files.contentsOfDirectory(
@@ -104,18 +115,36 @@ public actor Archive {
                 continue
             }
             found = true
-            do {
-                added += try importProfile(profile, from: source, into: db)
+            let target = snapshots.appendingPathComponent("Chrome").appendingPathComponent(profile)
+                .appendingPathComponent("History.sqlite")
+            let stamp = fileStamp(of: source)
+            if stamp == importedStamps[profile], files.fileExists(atPath: target.path) {
                 imported.append(profile)
+                continue
+            }
+            // Chrome 运行时以独占锁打开 History，直接读取会报 database is locked。
+            // 先把数据库文件复制到私有暂存目录，再从副本读取。
+            let staging: URL
+            let copy: URL
+            do {
+                staging = try makeStagingDirectory()
+                copy = try stageCopy(of: source, in: staging)
+            } catch {
+                warnings.append("\(profile)：归档失败（\(error.localizedDescription)）")
+                continue
+            }
+            defer { try? files.removeItem(at: staging) }
+            do {
+                added += try importProfile(profile, from: copy, into: db)
+                imported.append(profile)
+                importedStamps[profile] = stamp
             } catch {
                 warnings.append("\(profile)：归档失败（\(error.localizedDescription)）")
                 continue
             }
             do {
-                let target = snapshots.appendingPathComponent("Chrome").appendingPathComponent(profile)
-                    .appendingPathComponent("History.sqlite")
                 if !files.fileExists(atPath: target.path) {
-                    try snapshot(Database(source, readOnly: true), to: target)
+                    try snapshot(Database(copy), to: target)
                 }
             } catch {
                 warnings.append("\(profile)：原始快照失败（\(error.localizedDescription)）")
@@ -134,7 +163,7 @@ public actor Archive {
 
     private func importProfile(_ profile: String, from source: URL, into db: Database) throws -> Int {
         let attach = try db.prepare("ATTACH DATABASE ? AS chrome")
-        try attach.bind(source.absoluteString + "?mode=ro", 1)
+        try attach.bind(source.path, 1)
         try attach.step()
         let change: Int
         do {
@@ -249,6 +278,57 @@ public actor Archive {
         let descriptor = open(url.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
         guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         close(descriptor)
+    }
+
+    private var stagingRoot: URL { directory.appendingPathComponent(".staging", isDirectory: true) }
+
+    private func makeStagingDirectory() throws -> URL {
+        let staging = stagingRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try privateDirectory(stagingRoot)
+        try privateDirectory(staging)
+        return staging
+    }
+
+    /// 记录 History 及其日志文件的大小和修改时间，用来判断复制期间 Chrome 是否写入过。
+    private func fileStamp(of source: URL) -> [FileStamp] {
+        Self.companions.map { suffix in
+            let path = source.path + suffix
+            guard let info = try? files.attributesOfItem(atPath: path) else { return FileStamp(size: -1, modified: nil) }
+            return FileStamp(size: (info[.size] as? NSNumber)?.int64Value ?? -1, modified: info[.modificationDate] as? Date)
+        }
+    }
+
+    private static let companions = ["", "-journal", "-wal"]
+
+    private func stageCopy(of source: URL, in staging: URL) throws -> URL {
+        let copy = staging.appendingPathComponent("History")
+        var lastError: Error?
+        for attempt in 0..<5 {
+            if attempt > 0 { usleep(useconds_t(200_000 * attempt)) }
+            let before = fileStamp(of: source)
+            for suffix in Self.companions {
+                let from = URL(fileURLWithPath: source.path + suffix)
+                let to = URL(fileURLWithPath: copy.path + suffix)
+                try? files.removeItem(at: to)
+                if files.fileExists(atPath: from.path) { try files.copyItem(at: from, to: to) }
+            }
+            try? files.removeItem(at: URL(fileURLWithPath: copy.path + "-shm"))
+            guard fileStamp(of: source) == before else {
+                lastError = DatabaseError(message: "Chrome 正在写入历史数据库，稍后会重试")
+                continue
+            }
+            do {
+                // 打开副本时 SQLite 会回放或回滚复制过来的日志，得到一致的数据。
+                let check = try Database(copy).prepare("PRAGMA quick_check")
+                guard try check.step(), check.text(0) == "ok" else {
+                    throw DatabaseError(message: "历史数据库副本校验未通过，稍后会重试")
+                }
+                return copy
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError ?? DatabaseError(message: "无法复制 Chrome 历史数据库")
     }
 
     private func snapshot(_ source: Database, to destination: URL) throws {

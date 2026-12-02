@@ -4,10 +4,24 @@
 
 ## 安装和使用
 
-1. 从 [GitHub Releases](https://github.com/HCO168/chrome-history-vault/releases/latest) 下载 `ChromeHistoryVault-1.0.0-macOS-universal.zip`，解压后将 `Chrome History Vault.app` 拖到「应用程序」。支持 macOS 13 或更新版本、Apple 芯片与 Intel。
+1. 从 [GitHub Releases](https://github.com/HCO168/chrome-history-vault/releases/latest) 下载 `ChromeHistoryVault-<版本>-macOS-universal.zip`，解压后将 `Chrome History Vault.app` 拖到「应用程序」。支持 macOS 13 或更新版本、Apple 芯片与 Intel。
 2. 打开 App，点击「开始本机归档」。首次运行会导入默认 Chrome 数据目录下各个用户资料的现存访问记录。
 3. 如需在每次登录后继续归档，首次运行时勾选「登录这台 Mac 时自动启动」，也可之后从「归档选项」开启。若系统要求批准，在「系统设置 → 通用 → 登录项」中检查状态。
 4. App 运行时每 15 分钟检查一次。关闭窗口后仍可通过菜单栏里的归档图标操作。点「立即归档」可以手动检查。
+
+Chrome 运行时会独占锁住正在使用的用户资料的历史数据库。App 会先把它复制到归档文件夹里的 `.staging/` 临时目录，再从副本读取，读完立即删除副本，不会改动 Chrome 的文件。
+
+## 更新
+
+App 启动后和之后每 24 小时会检查 [GitHub Releases](https://github.com/HCO168/chrome-history-vault/releases) 上的最新版本，也可以从「归档选项 → 检查更新…」或菜单栏手动检查。发现新版本时窗口顶部会出现提示，点「更新并重新打开」后，App 会下载安装包、核对 SHA-256、确认包内 App 的标识和版本，然后退出、替换自身并重新打开。替换失败时会恢复旧版本。在「归档选项」里可以关闭自动检查。
+
+仓库是私有仓库时，GitHub 不允许匿名读取发布信息。App 会使用本机 [GitHub CLI](https://cli.github.com) 已登录的凭据（`gh auth token`）；没有安装或没有登录 `gh` 时，自动检查会静默跳过，手动检查会提示原因。
+
+也可以先退出 App，再在终端里执行下面的命令，打开时直接检查并安装新版本：
+
+```bash
+open -a "Chrome History Vault" --args --install-update
+```
 
 Release 中的 App 使用临时签名，尚未获得 Apple 公证。GitHub 下载的副本可能被 Gatekeeper 拦截。可以按下文从源码在本机构建 App。应用不要求修改系统安全设置。
 
@@ -35,4 +49,4 @@ swift test
 ./scripts/package.sh
 ```
 
-`dist/` 中包含通用版 `.app`、Release ZIP 和 SHA-256 校验文件。通过脚本本机生成的 App 可直接从 `dist/` 打开，或复制到「应用程序」使用。
+版本号写在 `VERSION` 文件里。`dist/` 中包含通用版 `.app`、Release ZIP 和 SHA-256 校验文件。发布新版本时，先修改 `VERSION` 和 `CHANGELOG.md`，打包后把 ZIP 和 `.sha256` 一起上传到标签为 `v<版本>` 的 GitHub Release，已安装的 App 就能检测到更新。通过脚本本机生成的 App 可直接从 `dist/` 打开，或复制到「应用程序」使用。
