@@ -2,7 +2,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-version="1.0.0"
+version="${VERSION_OVERRIDE:-$(tr -d '[:space:]' < VERSION)}"
+build="$(git rev-list --count HEAD 2>/dev/null || echo 1)"
+rm -rf "dist/Chrome History Vault.app"
 app="dist/Chrome History Vault.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 mkdir -p "$PWD/.build/clang-cache"
@@ -18,7 +20,7 @@ done
 
 lipo -create "${binaries[@]}" -output "$app/Contents/MacOS/HistoryVault"
 chmod +x "$app/Contents/MacOS/HistoryVault"
-sed "s/@VERSION@/$version/g" scripts/Info.plist > "$app/Contents/Info.plist"
+sed -e "s/@VERSION@/$version/g" -e "s/@BUILD@/$build/g" scripts/Info.plist > "$app/Contents/Info.plist"
 xcrun swift scripts/make-icon.swift "$app/Contents/Resources/AppIcon.icns"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
