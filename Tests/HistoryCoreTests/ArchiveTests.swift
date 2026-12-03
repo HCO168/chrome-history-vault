@@ -103,6 +103,54 @@ final class ArchiveTests: XCTestCase {
         withExtendedLifetime(chromeConnection) {}
     }
 
+    func testSkipsPausedProfilesAndKeepsTheirArchive() async throws {
+        let first = try profile("Default")
+        _ = try profile("Profile 9", title: "学校")
+        let initial = try await archive.capture()
+        XCTAssertEqual(initial.added, 2)
+
+        try first.execute("INSERT INTO visits VALUES (6, 1, 11644473602123456)")
+        let paused = try await archive.capture(skipping: ["Default"])
+        XCTAssertEqual(paused.added, 0)
+        XCTAssertEqual(paused.skipped, ["Default"])
+        XCTAssertEqual(paused.profiles, ["Profile 9"])
+        XCTAssertTrue(paused.warnings.isEmpty, "\(paused.warnings)")
+        let kept = try await archive.page(profile: "Default")
+        XCTAssertEqual(kept.matching, 1)
+
+        let resumed = try await archive.capture()
+        XCTAssertEqual(resumed.added, 1)
+        XCTAssertTrue(resumed.skipped.isEmpty)
+    }
+
+    func testListsChromeProfilesWithNamesAndArchivedOnes() async throws {
+        let localState = """
+            {"profile":{"info_cache":{
+              "Default":{"name":"Wenhan","user_name":"wenhan@example.com"},
+              "Profile 9":{"name":"UCI","user_name":""}}}}
+            """
+        try Data(localState.utf8).write(to: chrome.appendingPathComponent("Local State"))
+        _ = try profile("Default")
+        _ = try profile("Profile 9")
+        try FileManager.default.createDirectory(at: chrome.appendingPathComponent("System Profile"),
+                                                withIntermediateDirectories: true)
+        _ = try await archive.capture()
+        try FileManager.default.removeItem(at: chrome.appendingPathComponent("Profile 9"))
+        _ = try profile("Profile 12")
+
+        let profiles = try await archive.profiles()
+        XCTAssertEqual(profiles.map(\.id), ["Default", "Profile 9", "Profile 12"])
+        XCTAssertEqual(profiles[0].displayName, "Wenhan")
+        XCTAssertEqual(profiles[0].email, "wenhan@example.com")
+        XCTAssertTrue(profiles[0].inChrome)
+        XCTAssertEqual(profiles[0].archived, 1)
+        XCTAssertEqual(profiles[1].displayName, "UCI")
+        XCTAssertFalse(profiles[1].inChrome)
+        XCTAssertEqual(profiles[1].archived, 1)
+        XCTAssertEqual(profiles[2].displayName, "Profile 12")
+        XCTAssertEqual(profiles[2].archived, 0)
+    }
+
     func testReportsBrokenProfileAndRetriesWithoutLosingGoodData() async throws {
         _ = try profile("Default")
         let directory = chrome.appendingPathComponent("Broken")
