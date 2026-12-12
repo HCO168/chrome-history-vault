@@ -1,0 +1,15 @@
+{
+  "name": "Chrome History Vault",
+  "port": 4870,
+  "language": "简体中文",
+  "modules": {
+    "app": "Chrome History Vault"
+  },
+  "git": {
+    "promotion": [
+      "dev",
+      "main"
+    ],
+    "branchPrefix": "codex/"
+  }
+}
