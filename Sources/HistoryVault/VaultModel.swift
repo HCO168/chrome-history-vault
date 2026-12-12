@@ -19,6 +19,10 @@ final class VaultModel: ObservableObject {
     @Published var query = ""
     @Published var profile = ""
     @Published private(set) var offset = 0
+    /// Chrome 中的用户资料和只剩归档记录的用户资料。
+    @Published private(set) var profiles: [ChromeProfile] = []
+    /// 暂停归档的用户资料目录名。存的是排除名单，这样 Chrome 里新出现的用户默认会归档。
+    @Published private(set) var skippedProfiles: Set<String>
 
     let pageSize = 100
     let archive: Archive
@@ -32,8 +36,10 @@ final class VaultModel: ObservableObject {
             directory: library.appendingPathComponent("Chrome History Vault", isDirectory: true),
             chromeDirectory: library.appendingPathComponent("Google/Chrome", isDirectory: true)
         )
+        skippedProfiles = Set(defaults.stringArray(forKey: "skippedProfiles") ?? [])
         hasStarted = defaults.bool(forKey: "hasStarted")
         automatic = defaults.bool(forKey: "automatic")
+        loadProfiles()
         if hasStarted { reload(reset: true) }
         if automatic { schedule() }
     }
@@ -68,8 +74,9 @@ final class VaultModel: ObservableObject {
         captureError = nil
         defer { busy = false }
         do {
-            report = try await archive.capture()
+            report = try await archive.capture(skipping: skippedProfiles)
             reload(reset: false)
+            loadProfiles()
         } catch {
             captureError = "归档失败。\(error.localizedDescription)"
         }
@@ -95,6 +102,33 @@ final class VaultModel: ObservableObject {
                 operationError = "无法读取归档。\(error.localizedDescription)"
             }
         }
+    }
+
+    func loadProfiles() {
+        Task {
+            do { profiles = try await archive.profiles() }
+            catch { operationError = "无法读取 Chrome 用户资料。\(error.localizedDescription)" }
+        }
+    }
+
+    func isArchiving(_ profile: String) -> Bool { !skippedProfiles.contains(profile) }
+
+    /// 开启或暂停某个用户的归档。重新开启时立即归档一次，补上暂停期间 Chrome 仍保留的记录。
+    func setArchiving(_ profile: String, _ enabled: Bool) {
+        setArchiving([profile], enabled)
+    }
+
+    func setArchiving(_ list: [String], _ enabled: Bool) {
+        let before = skippedProfiles
+        if enabled { skippedProfiles.subtract(list) } else { skippedProfiles.formUnion(list) }
+        guard skippedProfiles != before else { return }
+        defaults.set(skippedProfiles.sorted(), forKey: "skippedProfiles")
+        if enabled, hasStarted { Task { await capture() } }
+    }
+
+    /// 归档中显示的用户名称，例如「UCI」；没有名称时用目录名。
+    func profileName(_ id: String) -> String {
+        profiles.first { $0.id == id }?.displayName ?? id
     }
 
     func navigate(by direction: Int) {

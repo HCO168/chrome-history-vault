@@ -45,6 +45,7 @@ private struct VaultView: View {
     @ObservedObject var model: VaultModel
     @ObservedObject var updater: Updater
     @State private var startAtLogin = false
+    @State private var choosingProfiles = false
     @Environment(\.controlActiveState) private var windowState
 
     var body: some View {
@@ -54,6 +55,7 @@ private struct VaultView: View {
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .onChange(of: windowState) { _ in model.updateLoginStatus() }
+        .sheet(isPresented: $choosingProfiles) { ProfileSettings(model: model) }
         .alert("Chrome 历史归档", isPresented: Binding(
             get: { model.operationError != nil },
             set: { if !$0 { model.dismissError() } }
@@ -133,6 +135,8 @@ private struct VaultView: View {
             VStack(alignment: .leading, spacing: 12) {
                 Toggle("登录这台 Mac 时自动启动", isOn: $startAtLogin)
                     .toggleStyle(.checkbox)
+                Button("选择要归档的用户…") { model.loadProfiles(); choosingProfiles = true }
+                    .buttonStyle(.link)
                 Button("开始本机归档") {
                     model.start()
                     if startAtLogin { model.setLogin(true) }
@@ -176,6 +180,11 @@ private struct VaultView: View {
                             .frame(width: 7, height: 7)
                             .accessibilityHidden(true)
                         Text(model.automatic ? "自动归档 · 每 15 分钟" : "自动归档已暂停")
+                        if let paused = pausedCount, paused > 0 {
+                            Text("·").accessibilityHidden(true)
+                            Button("\(paused) 个用户未归档") { model.loadProfiles(); choosingProfiles = true }
+                                .buttonStyle(.link)
+                        }
                         if let report = model.report {
                             Text("·").accessibilityHidden(true)
                             Text("上次检查 \(report.time.formatted(date: .abbreviated, time: .shortened)) · 新增 \(report.added.formatted()) 条")
@@ -201,6 +210,7 @@ private struct VaultView: View {
                         .disabled(model.exporting || model.page?.total == 0 || model.page == nil)
                     Button("在访达中打开归档文件夹", action: model.revealArchive)
                         .disabled(model.page == nil)
+                    Button("选择归档的用户…") { model.loadProfiles(); choosingProfiles = true }
                     Divider()
                     Button(model.automatic ? "暂停自动归档" : "恢复自动归档") {
                         model.setAutomatic(!model.automatic)
@@ -233,6 +243,12 @@ private struct VaultView: View {
         .padding(.vertical, 21)
         .frame(maxWidth: .infinity)
         .background(.regularMaterial)
+    }
+
+    /// 仍在 Chrome 中、但被暂停归档的用户数。
+    private var pausedCount: Int? {
+        guard !model.profiles.isEmpty else { return nil }
+        return model.profiles.filter { $0.inChrome && !model.isArchiving($0.id) }.count
     }
 
     private func warningBox(_ warnings: [String]) -> some View {
@@ -270,7 +286,7 @@ private struct VaultView: View {
             .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color.secondary.opacity(0.24)))
             Picker("用户资料", selection: $model.profile) {
                 Text("所有用户资料").tag("")
-                ForEach(model.page?.profiles ?? [], id: \.self) { Text($0).tag($0) }
+                ForEach(model.page?.profiles ?? [], id: \.self) { Text(model.profileName($0)).tag($0) }
             }
             .labelsHidden()
             .accessibilityLabel("用户资料")
@@ -311,7 +327,7 @@ private struct VaultView: View {
                         VStack(alignment: .trailing, spacing: 4) {
                             Text(visit.date.formatted(date: .abbreviated, time: .shortened))
                                 .font(.callout.monospacedDigit())
-                            Text(visit.profile).font(.caption).foregroundStyle(.secondary)
+                            Text(model.profileName(visit.profile)).font(.caption).foregroundStyle(.secondary)
                         }
                         if let url = visit.webURL {
                             Button {
@@ -364,5 +380,78 @@ private struct VaultView: View {
         }
         .font(.callout)
         .foregroundStyle(.secondary)
+    }
+}
+
+/// 选择哪些 Chrome 用户参与归档。
+private struct ProfileSettings: View {
+    @ObservedObject var model: VaultModel
+    @Environment(\.dismiss) private var dismiss
+
+    private var current: [ChromeProfile] { model.profiles.filter(\.inChrome) }
+    private var removed: [ChromeProfile] { model.profiles.filter { !$0.inChrome } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("归档的用户").font(.title2.bold())
+                Text("关闭后不再归档这个用户的新访问记录，已归档的记录会保留，仍可搜索和导出。Chrome 里新添加的用户默认会归档。")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            List {
+                if current.isEmpty {
+                    Text("没有找到有历史记录的 Chrome 用户。").foregroundStyle(.secondary)
+                } else {
+                    Section("Chrome 中的用户") {
+                        ForEach(current) { profile in
+                            Toggle(isOn: Binding(
+                                get: { model.isArchiving(profile.id) },
+                                set: { model.setArchiving(profile.id, $0) }
+                            )) { row(profile) }
+                            .toggleStyle(.switch)
+                        }
+                    }
+                }
+                if !removed.isEmpty {
+                    Section("已不在 Chrome 中") {
+                        ForEach(removed) { profile in row(profile) }
+                    }
+                }
+            }
+            .listStyle(.inset(alternatesRowBackgrounds: true))
+            HStack {
+                Button("全部开启") { model.setArchiving(current.map(\.id), true) }
+                    .disabled(current.allSatisfy { model.isArchiving($0.id) })
+                Button("全部关闭") { model.setArchiving(current.map(\.id), false) }
+                    .disabled(current.allSatisfy { !model.isArchiving($0.id) })
+                Spacer()
+                Button("完成") { dismiss() }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(22)
+        .frame(width: 540, height: 500)
+    }
+
+    private func row(_ profile: ChromeProfile) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(profile.displayName).fontWeight(.medium)
+                    if profile.displayName != profile.id {
+                        Text(profile.id).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                if !profile.email.isEmpty {
+                    Text(profile.email).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            Text("已归档 \(profile.archived.formatted()) 条")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 3)
     }
 }
