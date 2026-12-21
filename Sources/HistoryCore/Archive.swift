@@ -37,6 +37,24 @@ public struct CaptureReport: Sendable {
     public let profiles: [String]
     public let added: Int
     public let warnings: [String]
+    /// 按设置暂停归档、本次跳过的用户资料目录名。
+    public var skipped: [String] = []
+}
+
+/// 一个 Chrome 用户资料：可能仍在 Chrome 中，也可能只剩归档里的记录。
+public struct ChromeProfile: Identifiable, Hashable, Sendable {
+    /// Chrome 数据目录下的文件夹名，例如 Default、Profile 9。归档以它区分用户。
+    public let id: String
+    /// Chrome 里显示的用户名称。
+    public let name: String
+    /// 登录的 Google 账号邮箱，没有登录时为空。
+    public let email: String
+    /// Chrome 数据目录里是否还有这个用户的历史数据库。
+    public let inChrome: Bool
+    /// 归档中已有的访问记录条数。
+    public let archived: Int
+
+    public var displayName: String { name.isEmpty || name == id ? id : name }
 }
 
 public actor Archive {
@@ -72,7 +90,8 @@ public actor Archive {
         return db
     }
 
-    public func capture(now: Date = .now) throws -> CaptureReport {
+    /// - Parameter skipping: 暂停归档的用户资料目录名。新出现的用户资料不在其中，默认会归档。
+    public func capture(now: Date = .now, skipping: Set<String> = []) throws -> CaptureReport {
         let db = try database()
         if !cleanedStaging {
             try? files.removeItem(at: stagingRoot)
@@ -93,6 +112,7 @@ public actor Archive {
         }
 
         var imported: [String] = []
+        var skipped: [String] = []
         var warnings: [String] = []
         var added = 0
         var found = false
@@ -115,6 +135,10 @@ public actor Archive {
                 continue
             }
             found = true
+            if skipping.contains(profile) {
+                skipped.append(profile)
+                continue
+            }
             let target = snapshots.appendingPathComponent("Chrome").appendingPathComponent(profile)
                 .appendingPathComponent("History.sqlite")
             let stamp = fileStamp(of: source)
@@ -158,7 +182,52 @@ public actor Archive {
             }
         }
         if !found { warnings.append("未发现有历史记录的 Chrome 用户资料。请先用 Chrome 访问网页。") }
-        return CaptureReport(time: now, profiles: imported, added: added, warnings: warnings)
+        return CaptureReport(time: now, profiles: imported, added: added, warnings: warnings, skipped: skipped)
+    }
+
+    /// 列出 Chrome 中有历史数据库的用户资料，以及只剩归档记录的用户资料。
+    public func profiles() throws -> [ChromeProfile] {
+        let db = try database()
+        var archived: [String: Int] = [:]
+        let counts = try db.prepare("SELECT profile, count(*) FROM archive GROUP BY profile")
+        while try counts.step() { archived[counts.text(0)] = Int(counts.integer(1)) }
+
+        let info = chromeProfileInfo()
+        var present: Set<String> = []
+        let entries = (try? files.contentsOfDirectory(
+            at: chromeDirectory, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles])) ?? []
+        for entry in entries {
+            let values = try? entry.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            guard values?.isDirectory == true, values?.isSymbolicLink != true else { continue }
+            let history = entry.appendingPathComponent("History")
+            guard (try? history.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else { continue }
+            present.insert(entry.lastPathComponent)
+        }
+        return present.union(archived.keys).map { id in
+            let details = info[id]
+            let name = details?.name ?? (id == "Guest Profile" ? "访客" : id)
+            return ChromeProfile(id: id, name: name, email: details?.email ?? "",
+                                 inChrome: present.contains(id), archived: archived[id] ?? 0)
+        }
+        .sorted { $0.id.localizedStandardCompare($1.id) == .orderedAscending }
+    }
+
+    /// 从 Chrome 的 Local State 读取各用户资料的显示名称和登录邮箱。
+    private func chromeProfileInfo() -> [String: (name: String, email: String)] {
+        let file = chromeDirectory.appendingPathComponent("Local State")
+        guard let data = try? Data(contentsOf: file),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let profile = root["profile"] as? [String: Any],
+              let cache = profile["info_cache"] as? [String: Any] else { return [:] }
+        var result: [String: (name: String, email: String)] = [:]
+        for (id, value) in cache {
+            guard let entry = value as? [String: Any] else { continue }
+            let name = (entry["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let email = (entry["user_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            result[id] = (name, email)
+        }
+        return result
     }
 
     private func importProfile(_ profile: String, from source: URL, into db: Database) throws -> Int {
