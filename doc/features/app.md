@@ -5,7 +5,7 @@
 ## 待规划
 
 ### 独立备份插件与强制多账号
-<!-- feature:app-f1 status=doing h=6dbdbe2ee7 date=2026-12-20 -->
-> <!--feature-badge--> 🔵 **开发中** · `app-f1` · 2026-12-20
+<!-- feature:app-f1 status=done h=6dbdbe2ee7 date=2026-12-20 impl=plugin%2Fplugin.py%3A%3Arun -->
+> <!--feature-badge--> 🟢 **已持久化** · `app-f1` · 2026-12-20
 
 由 OmniVault 统一管理同步，插件枚举并核对账号，分账号保存数据和进度。
