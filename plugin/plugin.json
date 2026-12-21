@@ -1,0 +1,12 @@
+{
+  "id": "browser-history",
+  "name": "浏览记录",
+  "version": "1.0.0",
+  "protocol": 1,
+  "multi_account": true,
+  "folders": false,
+  "runtime": "python3",
+  "auth": "读取本机 Chromium 用户资料和旧版历史归档",
+  "requires": "Python 3.9+",
+  "repository": "https://github.com/HCO168/chrome-history-vault"
+}

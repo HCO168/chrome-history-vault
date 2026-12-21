@@ -1,0 +1,11 @@
+# app
+
+> 功能与架构文档：只写这个模块做什么、怎么组成，不写代码细节。格式与状态见 `doc/features/README.md`。
+
+## 待规划
+
+### 独立备份插件与强制多账号
+<!-- feature:app-f1 status=doing h=6dbdbe2ee7 date=2026-12-20 -->
+> <!--feature-badge--> 🔵 **开发中** · `app-f1` · 2026-12-20
+
+由 OmniVault 统一管理同步，插件枚举并核对账号，分账号保存数据和进度。
