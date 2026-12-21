@@ -1,0 +1,19 @@
+[package]
+name = "omnivault-browser-history-plugin"
+version = "1.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "plugin"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+chrono = "0.4"
+dirs = "7"
+tempfile = "3"
+rusqlite = { version = "0.43", features = ["bundled"] }

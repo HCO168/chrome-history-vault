@@ -9,3 +9,9 @@
 > <!--feature-badge--> 🟢 **已持久化** · `app-f1` · 2026-12-20
 
 由 OmniVault 统一管理同步，插件枚举并核对账号，分账号保存数据和进度。
+
+### 官方插件原生运行
+<!-- feature:app-f2 status=doing h=aa6b169eab date=2026-12-20 -->
+> <!--feature-badge--> 🔵 **开发中** · `app-f2` · 2026-12-20
+
+官方插件使用独立 Rust 可执行文件，无需 Python。保持多账号校验及第三方跨语言兼容。

@@ -2,7 +2,7 @@
 
 ## OmniVault 独立插件
 
-在 OmniVault 的来源页安装本仓库的 `plugin/`，无需启动旧版 App。插件自动识别各浏览器资料并只读导入旧 Archive.sqlite，保留原归档。每份资料可以单独备份和停用。需要 Python 3.9 或以上版本。以下独立 App 说明保留供旧版用户使用。
+在 OmniVault 的来源页安装本仓库构建的 `plugin/target/package/`，无需启动旧版 App。插件自动识别各浏览器资料并只读导入旧 Archive.sqlite，保留原归档。每份资料可以单独备份和停用。官方插件由 Rust 编写，使用时无需安装 Python 或 Rust。在 macOS 或 Linux 从源码构建可运行 `./plugin/build.sh`。选择对应系统与处理器的安装目录即可升级，已有账号和进度保留。以下独立 App 说明保留供旧版用户使用。
 
 ## 原有采集与使用说明
 
